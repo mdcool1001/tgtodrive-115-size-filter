@@ -21,10 +21,14 @@ TgtoDrive 插件：115 大文件预过滤
 安全默认值：dry_run 默认开启，只报告不移动/删除。
 先用测试目录跑通、核对日志，再关闭 dry_run 并设定时。
 
-本插件直接调用 115 网页接口（webapi.115.com），需要你在插件表单里
-填自己的 115 Cookie（只填在你自己的 TgtoDrive 里，不要发给任何人）。
+本插件直接调用 115 网页接口（webapi.115.com）。默认继承模式下，插件
+凭 TgtoDrive 的 OpenAPI 令牌调用 POST /api/115/openapi-cookie，临时
+取得宿主当前保存的 115 Cookie，只在本轮内存中使用，不落盘、不进日志；
+你只需在「实用工具 → OpenAPI」创建一个令牌填进插件表单。也可切换为
+手动模式，直接填 115 Cookie。
 注意 TgtoDrive 插件表单的 password 字段只是界面遮蔽，保存值是服务器
 上的明文 JSON，请确保 TgtoDrive 本身不暴露公网、db 目录不外泄。
+OpenAPI 令牌具有后台管理员权限，只给可信插件使用，可随时撤销。
 """
 
 import json
@@ -37,17 +41,42 @@ PLUGIN_MANIFEST = {
     "schema_version": 1,
     "id": "pan115-size-filter",
     "name": "115 大文件预过滤（防洗版）",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "description": "整理前拦下超过阈值的单个视频文件，隔离或删除，避免洗版掉原有小文件",
     "author": "Muse",
     "timeout": 1800,
     "inputs": [
         {
-            "name": "cookie",
-            "label": "115 Cookie",
+            "name": "auth_mode",
+            "label": "115 凭据来源",
+            "type": "select",
+            "default": "inherit",
+            "options": [
+                {"label": "继承 TgtoDrive 已登录的 115 Cookie（推荐）", "value": "inherit"},
+                {"label": "手动填写 115 Cookie", "value": "manual"},
+            ],
+            "help": "继承模式需在「实用工具 → OpenAPI」创建访问令牌填到下面，插件临时取宿主 Cookie，只在内存中使用。",
+        },
+        {
+            "name": "openapi_token",
+            "label": "TgtoDrive OpenAPI 令牌（继承模式必填）",
             "type": "password",
-            "required": True,
-            "help": "登录 115.com 后浏览器里的 Cookie，需含 UID/CID/SEID。只填在自己的 TgtoDrive 里，不要发给任何人。",
+            "default": "",
+            "help": "在「实用工具 → OpenAPI」创建。令牌有后台管理员权限，只填在自己的 TgtoDrive 里，可随时撤销。",
+        },
+        {
+            "name": "openapi_base_url",
+            "label": "TgtoDrive 地址（继承模式）",
+            "type": "text",
+            "default": "http://127.0.0.1:12366",
+            "help": "插件在容器内运行时默认即可；端口改过或反代部署时按实际填写。",
+        },
+        {
+            "name": "cookie",
+            "label": "115 Cookie（手动模式必填）",
+            "type": "password",
+            "default": "",
+            "help": "仅手动模式使用：登录 115.com 后浏览器里的 Cookie，需含 UID/CID/SEID。不要发给任何人。",
         },
         {
             "name": "mode",
@@ -328,12 +357,28 @@ def _collect_files(client, root_cid, skip_ids):
 
 
 def _validate(params):
+    auth_mode = params.get("auth_mode") or "inherit"
+    if auth_mode not in ("inherit", "manual"):
+        raise ValueError("未知凭据来源：%s" % auth_mode)
     cookie = str(params.get("cookie") or "").strip()
-    if not cookie:
-        raise ValueError("请填写 115 Cookie")
-    for key in ("UID=", "CID=", "SEID="):
-        if key not in cookie:
-            raise ValueError("Cookie 缺少 %s，请重新从浏览器复制完整 Cookie" % key)
+    openapi_token = str(params.get("openapi_token") or "").strip()
+    openapi_base_url = str(
+        params.get("openapi_base_url") or "http://127.0.0.1:12366"
+    ).strip().rstrip("/")
+    if auth_mode == "manual":
+        if not cookie:
+            raise ValueError("手动模式请填写 115 Cookie，或切换为继承模式")
+        for key in ("UID=", "CID=", "SEID="):
+            if key not in cookie:
+                raise ValueError("Cookie 缺少 %s，请重新从浏览器复制完整 Cookie" % key)
+    else:
+        if not openapi_token:
+            raise ValueError(
+                "继承模式请填写 TgtoDrive OpenAPI 令牌"
+                "（实用工具 → OpenAPI 创建），或切换为手动模式"
+            )
+        if not openapi_base_url.startswith(("http://", "https://")):
+            raise ValueError("TgtoDrive 地址必须以 http:// 或 https:// 开头")
     mode = params.get("mode") or "source_filter"
     if mode not in ("source_filter", "inbox_gate"):
         raise ValueError("未知模式：%s" % mode)
@@ -363,7 +408,10 @@ def _validate(params):
     if threshold_gib <= 0:
         raise ValueError("单文件上限必须大于 0")
     return {
+        "auth_mode": auth_mode,
         "cookie": cookie,
+        "openapi_token": openapi_token,
+        "openapi_base_url": openapi_base_url,
         "mode": mode,
         "over_action": over_action,
         "scan_cid": scan_cid,
@@ -506,7 +554,57 @@ def execute(params, client):
     return summary
 
 
+def fetch_inherited_cookie(base_url, token, opener=None):
+    """凭 TgtoDrive OpenAPI 令牌临时取得宿主保存的 115 Cookie。
+
+    只返回给调用方在本轮内存中使用；不打印、不落盘。
+    """
+    url = base_url.rstrip("/") + "/api/115/openapi-cookie"
+    request = urllib.request.Request(
+        url,
+        data=b"{}",
+        headers={
+            "Authorization": "Bearer " + token,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+        method="POST",
+    )
+    if opener is None:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request, timeout=15) as response:
+            body = response.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        hints = {
+            401: "OpenAPI 令牌无效或已撤销，请在「实用工具 → OpenAPI」重新创建",
+            403: "OpenAPI 令牌无权读取 115 Cookie",
+            503: "TgtoDrive 当前没有可用的 115 Cookie，请先在宿主里登录 115",
+        }
+        raise RuntimeError(
+            "继承 115 Cookie 失败（HTTP %s）：%s"
+            % (exc.code, hints.get(exc.code, "请检查 TgtoDrive 地址与令牌"))
+        )
+    except urllib.error.URLError as exc:
+        raise RuntimeError(
+            "连不上 TgtoDrive（%s），请检查插件表单里的 TgtoDrive 地址" % exc.reason
+        )
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        raise RuntimeError("继承 115 Cookie 失败：TgtoDrive 返回非 JSON")
+    cookie = str(payload.get("cookie") or "").strip()
+    if not payload.get("success") or not cookie:
+        raise RuntimeError("继承 115 Cookie 失败：宿主未返回 Cookie，请先在 TgtoDrive 里登录 115")
+    return cookie
+
+
 def run(params, context):
     cfg = _validate(params)
-    client = Pan115(cfg["cookie"], interval=cfg["interval"], proxy=cfg["proxy"])
+    if cfg["auth_mode"] == "inherit":
+        cookie = fetch_inherited_cookie(cfg["openapi_base_url"], cfg["openapi_token"])
+        print("已继承 TgtoDrive 当前的 115 登录态（Cookie 仅在本轮内存中使用）")
+    else:
+        cookie = cfg["cookie"]
+    client = Pan115(cookie, interval=cfg["interval"], proxy=cfg["proxy"])
     return execute(params, client)
